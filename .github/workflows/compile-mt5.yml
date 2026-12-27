@@ -5,70 +5,159 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - "MQL5/Experts/gibsonv2.mq5"
+      - "**/gibsonv2.mq5"
       - ".github/workflows/compile-mt5.yml"
 
 jobs:
   compile:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
-      - name: Download repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download MT5 installer
+      - name: Download MT5
         shell: pwsh
         run: |
-          $url = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
           $installer = "$env:RUNNER_TEMP\mt5setup.exe"
-          Invoke-WebRequest $url -OutFile $installer
+
+          Invoke-WebRequest `
+            "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" `
+            -OutFile $installer
+
+          if (!(Test-Path $installer)) {
+            throw "MT5 installer not downloaded"
+          }
 
       - name: Install MT5
         shell: pwsh
         run: |
           $installer = "$env:RUNNER_TEMP\mt5setup.exe"
+
           Start-Process $installer -ArgumentList "/auto" -Wait
 
-          $editor = Get-ChildItem `
+          $terminal = Get-ChildItem `
             "$env:ProgramFiles", `
             "${env:ProgramFiles(x86)}", `
             "$env:LOCALAPPDATA\Programs" `
-            -Filter metaeditor64.exe `
+            -Filter terminal64.exe `
             -Recurse -ErrorAction SilentlyContinue |
             Select-Object -First 1
 
-          if (!$editor) {
-            throw "MetaEditor installation not found"
+          if (!$terminal) {
+            throw "MT5 terminal64.exe not found"
           }
 
-          "METAEDITOR=$($editor.FullName)" |
+          $mt5dir = $terminal.DirectoryName
+
+          "MT5_DIR=$mt5dir" |
             Out-File $env:GITHUB_ENV -Append
+
+          Write-Host "MT5 installed at $mt5dir"
+
+      - name: Initialize MT5 and locate standard libraries
+        shell: pwsh
+        run: |
+          $terminal = Join-Path $env:MT5_DIR "terminal64.exe"
+
+          $process = Start-Process `
+            -FilePath $terminal `
+            -ArgumentList "/portable" `
+            -PassThru
+
+          Start-Sleep -Seconds 25
+
+          $include = Join-Path $env:MT5_DIR "MQL5\Include"
+
+          if (!(Test-Path "$include\Trade\Trade.mqh")) {
+            $found = Get-ChildItem `
+              "$env:APPDATA\MetaQuotes\Terminal", `
+              $env:MT5_DIR `
+              -Filter Trade.mqh `
+              -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+
+            if ($found) {
+              $include = $found.Directory.Parent.FullName
+              Write-Host "Found standard library: $include"
+
+              $destination = Join-Path $env:MT5_DIR "MQL5\Include"
+
+              if ($include -ne $destination) {
+                New-Item -ItemType Directory `
+                  -Force -Path $destination | Out-Null
+
+                Copy-Item "$include\*" $destination `
+                  -Recurse -Force
+              }
+            }
+          }
+
+          if (!(Test-Path "$env:MT5_DIR\MQL5\Include\Trade\Trade.mqh")) {
+            throw "Standard MT5 Trade.mqh library is missing"
+          }
+
+          if (!$process.HasExited) {
+            Stop-Process -Id $process.Id -Force
+          }
+
+          Write-Host "MT5 standard libraries verified"
+
+      - name: Find Gibson V2 source
+        shell: pwsh
+        run: |
+          $source = Get-ChildItem `
+            $env:GITHUB_WORKSPACE `
+            -Filter gibsonv2.mq5 `
+            -Recurse -File |
+            Select-Object -First 1
+
+          if (!$source) {
+            throw "gibsonv2.mq5 not found"
+          }
+
+          "SOURCE_FILE=$($source.FullName)" |
+            Out-File $env:GITHUB_ENV -Append
+
+          Write-Host "Source: $($source.FullName)"
 
       - name: Compile Gibson V2
         shell: pwsh
         run: |
-          $source = (Resolve-Path "MQL5\Experts\gibsonv2.mq5").Path
-          $output = "MQL5\Experts\gibsonv2.ex5"
-          $log = "$env:RUNNER_TEMP\compile.log"
+          $editor = Join-Path $env:MT5_DIR "metaeditor64.exe"
+
+          if (!(Test-Path $editor)) {
+            throw "MetaEditor not found"
+          }
+
+          $log = "$env:RUNNER_TEMP\gibsonv2.log"
 
           Start-Process `
-            -FilePath $env:METAEDITOR `
-            -ArgumentList "/compile:`"$source`"", "/log:`"$log`"" `
+            -FilePath $editor `
+            -ArgumentList "/compile:`"$env:SOURCE_FILE`"", "/log:`"$log`"" `
             -Wait
 
           if (Test-Path $log) {
             Get-Content $log
           }
 
-          if (!(Test-Path $output)) {
-            throw "EX5 compilation failed"
+          $ex5 = [System.IO.Path]::ChangeExtension(
+            $env:SOURCE_FILE, ".ex5"
+          )
+
+          if (!(Test-Path $ex5)) {
+            throw "Compilation failed. EX5 not generated."
           }
 
-      - name: Upload compiled EA
+          Copy-Item $ex5 "$env:GITHUB_WORKSPACE\gibsonv2.ex5"
+
+          Write-Host "Gibson V2 compilation output created"
+
+      - name: Upload compiled EX5
         uses: actions/upload-artifact@v4
         with:
           name: GibsonV2-EX5
-          path: MQL5/Experts/gibsonv2.ex5
+          path: |
+            gibsonv2.ex5
           retention-days: 14
-          
