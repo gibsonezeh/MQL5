@@ -1,0 +1,74 @@
+
+name: Gibson V2 MT5 Compilation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "MQL5/Experts/gibsonv2.mq5"
+      - ".github/workflows/compile-mt5.yml"
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Download MT5 installer
+        shell: pwsh
+        run: |
+          $url = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
+          $installer = "$env:RUNNER_TEMP\mt5setup.exe"
+          Invoke-WebRequest $url -OutFile $installer
+
+      - name: Install MT5
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\mt5setup.exe"
+          Start-Process $installer -ArgumentList "/auto" -Wait
+
+          $editor = Get-ChildItem `
+            "$env:ProgramFiles", `
+            "${env:ProgramFiles(x86)}", `
+            "$env:LOCALAPPDATA\Programs" `
+            -Filter metaeditor64.exe `
+            -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+          if (!$editor) {
+            throw "MetaEditor installation not found"
+          }
+
+          "METAEDITOR=$($editor.FullName)" |
+            Out-File $env:GITHUB_ENV -Append
+
+      - name: Compile Gibson V2
+        shell: pwsh
+        run: |
+          $source = (Resolve-Path "MQL5\Experts\gibsonv2.mq5").Path
+          $output = "MQL5\Experts\gibsonv2.ex5"
+          $log = "$env:RUNNER_TEMP\compile.log"
+
+          Start-Process `
+            -FilePath $env:METAEDITOR `
+            -ArgumentList "/compile:`"$source`"", "/log:`"$log`"" `
+            -Wait
+
+          if (Test-Path $log) {
+            Get-Content $log
+          }
+
+          if (!(Test-Path $output)) {
+            throw "EX5 compilation failed"
+          }
+
+      - name: Upload compiled EA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GibsonV2-EX5
+          path: MQL5/Experts/gibsonv2.ex5
+          retention-days: 14
+          
